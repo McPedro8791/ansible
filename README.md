@@ -31,3 +31,8 @@ All of them run against `localhost` of the target and change at most files under
 | `ticket-demo.yml` | `# ticket: required` and `# ticket-pattern:`: a real run needs a ticket of the form ABC-123 |
 | `full-header-demo.yml` | every header line at once |
 | `parameter-demo.yml`, `const-demo.yml`, `k8s-version-demo.yml`, `repo-dirs-demo.yml`, `openbao-demo.yml` | parameters of all types, constants, the Kubernetes version, lists from the repository, values from OpenBao |
+
+## Mail migration
+
+`playbooks/mail-migration.yml` copies a Microsoft 365 mailbox to another IMAP server (default `mail.haussl.at`) with
+[imapsync](https://imapsync.lamiral.info/). Setup and order of the steps (German): [docs/mail-migration.md](docs/mail-migration.md).

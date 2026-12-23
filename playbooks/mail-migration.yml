@@ -1,0 +1,169 @@
+---
+# name: Mail migration (Microsoft 365 to IMAP)
+# description: Copies one mailbox from Microsoft 365 to another IMAP server with imapsync; deletes nothing, can be repeated
+# timeout: 1440m
+# param: action | label=Action | type=select | options=login-test,dry-run,sync | default=login-test | required | help=login-test: only log in; dry-run: list what would be copied; sync: copy
+# param: source_mailbox | label=Microsoft 365 mailbox | required | pattern=^[^@\s]+@[^@\s]+$ | help=Primary address (UPN) of the mailbox
+# param: tenant_id | label=Tenant ID | required | pattern=^[A-Za-z0-9.-]+$ | help=Entra ID: Directory (tenant) ID
+# param: client_id | label=Client ID | required | pattern=^[0-9a-fA-F-]{36}$ | help=Entra ID: Application (client) ID
+# param: client_secret | label=Client secret | type=secret | required | help=The VALUE of the client secret, not its ID
+# param: target_host | label=Target server | default=mail.haussl.at | required | pattern=^[A-Za-z0-9.-]+$
+# param: target_security | label=Target encryption | type=select | options=ssl,starttls | default=ssl | required | help=ssl: port 993; starttls: port 143
+# param: target_user | label=Target login | required | help=Usually the full mail address
+# param: target_password | label=Target password | type=secret | required
+#
+# Setup in Entra ID and Exchange Online, and the order of the steps: docs/mail-migration.md.
+# Needs Docker on the target. "Dry run" (--check) copies nothing: action "sync" then behaves like "dry-run".
+- name: Copy a Microsoft 365 mailbox to another IMAP server
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    action: login-test # noqa: var-naming[no-reserved]
+    target_host: mail.haussl.at
+    target_security: ssl
+    source_host: outlook.office365.com
+    entra_token_url: "https://login.microsoftonline.com/{{ tenant_id }}/oauth2/v2.0/token"
+    imapsync_image: gilleslamiral/imapsync:2.326
+    imapsync_log_dir: "{{ lookup('env', 'HOME') }}/mail-migration-logs"
+    imapsync_docker_args: [] # extra arguments of "docker run", e.g. for a proxy
+    imapsync_extra_args: [] # e.g. ['--exclude', '^Archiv$'] or ['--maxbytespersecond', '500000']
+    container_name: "mail-migration-{{ source_mailbox | lower | regex_replace('[^a-z0-9_.-]', '_') }}"
+    docker_run:
+      - docker
+      - run
+      - --rm
+      - --user
+      - "{{ run_uid.stdout }}:{{ run_gid.stdout }}"
+      - --volume
+      - "{{ secrets_dir.path }}:/secrets"
+      - --volume
+      - "{{ imapsync_log_dir }}:/logs"
+    mode_args:
+      login-test: [--justlogin]
+      dry-run: [--dry]
+      sync: "{{ ['--dry'] if ansible_check_mode else [] }}"
+  tasks:
+    - name: Check the parameters
+      ansible.builtin.assert:
+        that:
+          - action in mode_args
+          - target_security in ['ssl', 'starttls']
+          - source_mailbox | default('') | length > 0
+          - target_user | default('') | length > 0
+          - client_secret | default('') | length > 0
+          - target_password | default('') | length > 0
+        quiet: true
+
+    - name: Copy the mailbox
+      block:
+        - name: Get the user ID
+          ansible.builtin.command: id -u
+          register: run_uid
+          changed_when: false
+          check_mode: false
+
+        - name: Get the group ID
+          ansible.builtin.command: id -g
+          register: run_gid
+          changed_when: false
+          check_mode: false
+
+        - name: Create the log directory
+          ansible.builtin.file:
+            path: "{{ imapsync_log_dir }}"
+            state: directory
+            mode: "0700"
+          check_mode: false
+
+        - name: Create a private directory for the credentials
+          ansible.builtin.tempfile:
+            state: directory
+            prefix: mail-migration-
+          register: secrets_dir
+          changed_when: false
+          check_mode: false
+
+        - name: Write the credentials (removed after the run)
+          ansible.builtin.copy:
+            dest: "{{ secrets_dir.path }}/{{ item.name }}"
+            content: "{{ item.content }}"
+            mode: "0600"
+          loop:
+            - name: entra.json
+              content: "{{ {'token_url': entra_token_url, 'client_id': client_id, 'client_secret': client_secret} | to_json }}"
+            - name: target-password
+              content: "{{ target_password }}\n"
+          no_log: true
+          changed_when: false
+          check_mode: false
+
+        - name: Copy the token script
+          ansible.builtin.copy:
+            src: entra-imap-token.pl
+            dest: "{{ secrets_dir.path }}/entra-imap-token.pl"
+            mode: "0600"
+          changed_when: false
+          check_mode: false
+
+        - name: Get a token from Entra ID
+          ansible.builtin.command:
+            argv: >-
+              {{ docker_run + imapsync_docker_args + [imapsync_image, 'perl', '/secrets/entra-imap-token.pl',
+                 '/secrets/entra.json', '/secrets/token'] }}
+          changed_when: false
+          check_mode: false
+
+        # The certificate of both servers is checked (SSL_verify_mode=1): imapsync does not do that by itself.
+        # No --delete option: neither side loses a message.
+        - name: "Run imapsync ({{ action }})"
+          ansible.builtin.command:
+            argv: >-
+              {{ docker_run + ['--name', container_name] + imapsync_docker_args
+                 + [imapsync_image, 'imapsync',
+                    '--office1', '--host1', source_host, '--user1', source_mailbox,
+                    '--oauthaccesstoken1', '/secrets/token',
+                    '--oauthrefreshcmd1', 'perl /secrets/entra-imap-token.pl /secrets/entra.json /secrets/token',
+                    '--host2', target_host, '--user2', target_user, '--passfile2', '/secrets/target-password',
+                    '--ssl2' if target_security == 'ssl' else '--tls2',
+                    '--sslargs1', 'SSL_verify_mode=1', '--sslargs1', 'SSL_verifycn_scheme=imap',
+                    '--sslargs2', 'SSL_verify_mode=1', '--sslargs2', 'SSL_verifycn_scheme=imap',
+                    '--sslargs2', 'SSL_verifycn_name=' ~ target_host,
+                    '--automap', '--addheader', '--log', '--logdir', '/logs']
+                 + mode_args[action] + imapsync_extra_args }}
+          register: imapsync
+          changed_when: action == 'sync' and not ansible_check_mode
+          failed_when: false
+          check_mode: false
+
+        - name: Show the result
+          ansible.builtin.debug:
+            msg: "{{ imapsync.stdout_lines | select('search', summary) | list }}"
+          vars:
+            summary: >-
+              (?i)^(Messages |Total bytes |Folders synced|Detected \d+ errors|Err \d+/|Exiting|Host[12]: (success|.*failure)|The sync looks|Transfer time)
+
+        - name: Fail if imapsync failed
+          ansible.builtin.fail:
+            msg: >-
+              imapsync ended with code {{ imapsync.rc }}{{ hints[imapsync.rc | string] | default('') }}.
+              Full log: {{ imapsync_log_dir }}. {{ imapsync.stderr_lines[-5:] | join(' ') }}
+          vars:
+            hints:
+              "12": " (no secure connection: certificate not valid for this server name?)"
+              "101": " (cannot connect to Microsoft 365)"
+              "102": " (cannot connect to the target server: name, port or certificate)"
+              "161": " (Microsoft 365 refused the login: see 'Fehlersuche' in docs/mail-migration.md)"
+              "162": " (the target server refused the login: check user and password)"
+              "113": " (the target mailbox is full)"
+              "125": " (docker could not start the container: is a sync of this mailbox still running?)"
+          when: imapsync.rc != 0
+
+      always:
+        - name: Remove the credentials
+          ansible.builtin.file:
+            path: "{{ secrets_dir.path }}"
+            state: absent
+          when: secrets_dir.path is defined
+          changed_when: false
+          check_mode: false
