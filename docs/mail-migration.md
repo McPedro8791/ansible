@@ -59,12 +59,34 @@ target_password: ...
 
 Die vollständigen Logs liegen in `~/mail-migration-logs`. Sie enthalten keine Passwörter, aber Ordnernamen und Adressen.
 
-## 4. Umstellen
+## 4. Umstellen (die Adresse bleibt gleich)
 
-1. Kalender (ICS) und Kontakte (CSV) aus Outlook exportieren und im neuen System importieren.
-2. Zieht die Domain mit um: TTL der DNS-Einträge einen Tag vorher senken, dann MX, SPF, DKIM, DMARC und Autodiscover umstellen.
-   Behält die Domain ihre Einträge und nur die Adresse ändert sich: in Microsoft 365 eine Weiterleitung einrichten.
-3. Nach der Umstellung `sync` noch ein- bis zweimal ausführen, damit Nachzügler mitkommen.
+Der MX-Eintrag gilt für die **ganze Domain**. Alle Postfächer, Aliase, Verteiler und freigegebenen Postfächer der Domain müssen
+vorher auf dem Zielserver existieren, sonst weist er Mails an sie ab.
+
+Einen Tag vorher:
+
+1. Den ersten `sync` abgeschlossen haben.
+2. Die TTL von MX, SPF und Autodiscover auf 300 Sekunden senken. Die alten Werte notieren, falls du zurück musst.
+3. Auf dem Zielserver Versand und Empfang testen und den DKIM-Schlüssel erzeugen.
+
+Am Tag der Umstellung:
+
+1. DNS ändern:
+
+   | Eintrag | Neuer Wert |
+   |---|---|
+   | MX | nur noch `mail.haussl.at` |
+   | SPF (TXT) | `v=spf1 mx -all`, solange noch über Microsoft gesendet wird: `v=spf1 mx include:spf.protection.outlook.com -all`; weitere Versanddienste ergänzen |
+   | DKIM (TXT) | Schlüssel des Zielservers als zusätzlicher Eintrag |
+   | DMARC (TXT) | bestehenden Eintrag behalten, sonst mit `v=DMARC1; p=none` beginnen |
+   | Autodiscover | nicht mehr `autodiscover.outlook.com`, sondern nach Vorgabe des Zielservers |
+
+2. In Exchange Online die Domain auf *Internes Relay* stellen und einen Connector zum Zielserver anlegen, solange im Tenant noch
+   jemand sendet. Sonst stellt Microsoft Mails aus dem eigenen Tenant weiter in das alte Postfach zu.
+3. Mailprogramme und Handys auf den neuen Server umstellen, das alte Konto dort entfernen.
+4. Kalender (ICS) und Kontakte (CSV) aus Outlook exportieren und im neuen System importieren.
+5. `sync` nach einigen Stunden und noch einmal nach ein bis zwei Tagen ausführen, damit Nachzügler mitkommen.
    Achtung: Mails, die auf dem neuen Server inzwischen gelöscht oder verschoben wurden, kopiert ein weiterer Lauf erneut.
 
 ## 5. Aufräumen
@@ -76,7 +98,8 @@ Remove-MailboxPermission -Identity "name@firma.at" -User <OBJEKT_ID_DER_UNTERNEH
 Remove-ServicePrincipal -Identity <OBJEKT_ID_DER_UNTERNEHMENSANWENDUNG>
 ```
 
-Dann die App-Registrierung löschen, die Datei mit den Passwörtern entfernen und zuletzt die Lizenz kündigen. Ohne Lizenz löscht
+Dann die App-Registrierung löschen, die Datei mit den Passwörtern entfernen und zuletzt die Lizenz kündigen. Wird die Domain aus dem
+Tenant entfernt, brauchen Konten mit dieser Adresse vorher einen anderen Anmeldenamen (`...onmicrosoft.com`). Ohne Lizenz löscht
 Microsoft das Postfach nach etwa 30 Tagen.
 
 ## Fehlersuche
